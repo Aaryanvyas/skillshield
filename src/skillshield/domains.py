@@ -8,9 +8,9 @@ import re
 import unicodedata
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlsplit
+from urllib.parse import urlsplit, urlunsplit
 
-_URL_RE = re.compile(r"(?:https?|wss?)://[^\s\"'<>()\[\]{}`]+", re.IGNORECASE)
+_URL_RE = re.compile(r"(?:https?|wss?)://[^\s\"'<>()\[\]{}`|]+", re.IGNORECASE)
 _TRAILING_URL_PUNCTUATION = ".,;:!?"
 
 _DEFAULT_BRAND_DOMAINS: dict[str, tuple[str, ...]] = {
@@ -234,17 +234,33 @@ def matched_brand_lookalike(
     return None
 
 
+def _redacted_url_snippet(raw_url: str) -> str:
+    """Strip userinfo, query parameters, and fragments from a URL evidence snippet."""
+    try:
+        parsed = urlsplit(raw_url)
+    except ValueError:
+        base = raw_url.split("?", 1)[0].split("#", 1)[0]
+        scheme, sep, rest = base.partition("://")
+        if not sep:
+            return base
+        authority, slash, path = rest.partition("/")
+        host_port = authority.rsplit("@", 1)[-1]
+        return f"{scheme}://{host_port}{slash}{path}"
+    netloc = parsed.netloc.rsplit("@", 1)[-1]
+    return urlunsplit((parsed.scheme, netloc, parsed.path, "", ""))
+
+
 def suspicious_idn_urls(text: str) -> list[str]:
-    """Return unique URLs whose host is punycode (``xn--``) or mixes Unicode scripts."""
+    """Return unique redacted URLs whose host is punycode (``xn--``) or mixes Unicode scripts."""
     seen: dict[str, None] = {}
     for raw, host in find_url_hosts(text):
         if is_punycode_or_mixed_script(host):
-            seen.setdefault(raw, None)
+            seen.setdefault(_redacted_url_snippet(raw), None)
     return list(seen)
 
 
 def brand_lookalike_urls(text: str) -> list[str]:
-    """Return unique URLs whose host contains a well-known brand outside its own domains."""
+    """Return unique redacted URLs whose host contains a well-known brand outside its own domains."""
     pairs = find_url_hosts(text)
     if not pairs:
         return []
@@ -252,7 +268,7 @@ def brand_lookalike_urls(text: str) -> list[str]:
     seen: dict[str, None] = {}
     for raw, host in pairs:
         if matched_brand_lookalike(host, brands) is not None:
-            seen.setdefault(raw, None)
+            seen.setdefault(_redacted_url_snippet(raw), None)
     return list(seen)
 
 

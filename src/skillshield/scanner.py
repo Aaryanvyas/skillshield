@@ -560,8 +560,10 @@ def _append_warning(existing: str, extra: str) -> str:
     return f"{existing}; {extra}" if existing else extra
 
 
-def _extract_listing_domains(text: str, listing: ToolListing | None):
-    if listing is None or "\\" not in text:
+def _extract_listing_domains(
+    text: str, listing: ToolListing | None, *, decode_json_urls: bool = False
+):
+    if (listing is None and not decode_json_urls) or "\\" not in text:
         return extract_domains(text), ""
     remaining_budget = _MAX_LISTING_URL_DECODE_CHARS
     truncated = False
@@ -625,6 +627,7 @@ class SkillScanner:
         *,
         _base64_budget: _Base64Budget | None = None,
         _reads_comments: bool | None = None,
+        _decode_json_urls: bool | None = None,
     ) -> SkillScanResult:
         """
         Scan a skill provided as plain text.
@@ -782,7 +785,17 @@ class SkillScanner:
                 )
             )
 
-        domains, domain_warning = _extract_listing_domains(text, listing)
+        decode_json_urls = (
+            _decode_json_urls
+            if _decode_json_urls is not None
+            else (
+                Path(name).name in _AGENT_SETTINGS_NAMES
+                or (Path(name).suffix.lower() == ".json" and '"mcpServers"' in text)
+            )
+        )
+        domains, domain_warning = _extract_listing_domains(
+            text, listing, decode_json_urls=decode_json_urls
+        )
         scan_warning = _append_warning(scan_warning, domain_warning)
 
         if listing is not None:
@@ -950,6 +963,11 @@ class SkillScanner:
             name=p.name,
             listing=listing,
             _reads_comments=p.suffix.lower() in _MARKDOWN_EXTENSIONS or _is_agent_rule_file(p),
+            _decode_json_urls=(
+                _is_agent_settings_file(p)
+                or (p.parent.name, p.name) == (".vscode", "mcp.json")
+                or (p.suffix.lower() == ".json" and '"mcpServers"' in text)
+            ),
         )
         if broken:
             # The text rules still ran, so their findings stay with the file, but a listing

@@ -199,6 +199,12 @@ def _print_domains(results, indent: str = "  ") -> None:
 
     for line in format_domains_text(aggregate_domains(results), escape_fn=shown, indent=indent):
         print(line)
+    for r in results:
+        if not r.scan_complete and r.scan_warning:
+            print(
+                f"{indent}Warning (incomplete domain inventory): "
+                f"{shown(r.skill_name)}: {shown(r.scan_warning)}"
+            )
 
 
 def _emit_batch(report, args, source: str | None = None) -> int:

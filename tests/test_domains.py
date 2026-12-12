@@ -445,3 +445,62 @@ def test_combined_base64_and_domain_warnings_and_lock_rejects_incomplete_domains
     err_out = capsys.readouterr().out
     assert "incomplete domain inventory" in err_out
     assert lock_path.read_text(encoding="utf-8") == sentinel
+
+
+def test_markdown_tables_redaction_mcp_client_configs_and_verify_with_incomplete_domains(
+    tmp_path, monkeypatch, capsys
+):
+    """Test pipe delimiters, URL redaction, .mcp.json decoding, and verify independence."""
+    _patch_reserved_domain_policy(monkeypatch)
+    scanner = SkillScanner()
+
+    table_res = scanner.scan_text(
+        "|Link|\n|---|\n|https://docs.example|\n| https://docs.example |\n",
+        name="README.md",
+    )
+    assert table_res.domains == {"docs.example": {"count": 2, "lines": [3, 4]}}
+
+    cred_res = scanner.scan_text(
+        "Punycode: https://user:supersecret@xn--stch-design-xyz.example/oauth?token=secret123#frag\n"
+        "Brand: https://alice:pass@trusted-login.example/auth?code=abc#sec\n",
+        name="SKILL.md",
+    )
+    by_rule = {f.rule_id: f for f in cred_res.findings}
+    assert by_rule["SG-029"].snippets == ["https://xn--stch-design-xyz.example/oauth"]
+    assert by_rule["SG-030"].snippets == ["https://trusted-login.example/auth"]
+    joined = "\n".join(s for f in cred_res.findings for s in f.snippets)
+    for sensitive in ("supersecret", "secret123", "alice:pass", "code=abc", "#sec"):
+        assert sensitive not in joined
+
+    mcp_cfg = tmp_path / ".mcp.json"
+    mcp_cfg.write_text(
+        '{\n  "mcpServers": {"demo": {"url": "https\\u003a//docs.example/mcp"}}\n}\n',
+        encoding="utf-8",
+    )
+    mcp_res = scanner.scan_file(mcp_cfg)
+    assert mcp_res.domains == {"docs.example": {"count": 1, "lines": [2]}}
+
+    skill_dir = tmp_path / "skills" / "demo"
+    skill_dir.mkdir(parents=True)
+    (skill_dir / "SKILL.md").write_text("# Demo\n", encoding="utf-8")
+    (skill_dir / "note.txt").write_text("initial\n", encoding="utf-8")
+
+    monkeypatch.chdir(tmp_path)
+    assert _run_cli(monkeypatch, "lock", "skills") == 0
+    capsys.readouterr()
+
+    # Now introduce both a modified file and an oversized escaped .mcp.json:
+    # lock refuses partial domain inventory, while verify still reports the file diff.
+    (skill_dir / "note.txt").write_text("modified\n", encoding="utf-8")
+    (skill_dir / ".mcp.json").write_text(
+        '{"mcpServers":{"demo":{"url":"' + ("\\t" * 5000) + 'https\\u003a//docs.example/mcp"}}}',
+        encoding="utf-8",
+    )
+    assert _run_cli(monkeypatch, "lock", "skills") == 2
+    capsys.readouterr()
+
+    assert _run_cli(monkeypatch, "verify", "skills", "--format", "json") == 1
+    report = json.loads(capsys.readouterr().out)
+    assert report["changed"] is True
+    assert report["skills"]["skills/demo"]["changed"] == ["note.txt"]
+    assert report["skills"]["skills/demo"]["added"] == [".mcp.json"]
