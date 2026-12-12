@@ -117,6 +117,8 @@ def lock_skill(
     """
     files: dict[str, str] = {}
     scanned = []
+    in_root: list[bool] = []
+    skill_root = skill.resolve(strict=False)
     skipped = {skill: False}
     for root, dirs, names in os.walk(skill, onerror=_raise):
         current = Path(root)
@@ -140,10 +142,12 @@ def lock_skill(
                 files[key] = f"symlink:{os.readlink(path).replace(os.sep, '/')}"
                 if path.is_file() and _is_scanned(path, skill):
                     scanned.append(path)
+                    in_root.append(_is_within(str(path.resolve(strict=False)), str(skill_root)))
             elif stat.S_ISREG(info.st_mode):
                 files[key] = _hash_file(path)
                 if _is_scanned(path, skill):
                     scanned.append(path)
+                    in_root.append(True)
             else:
                 raise LockError(f"{path} is not a regular file, a directory or a symbolic link")
     results = [scanner.scan_file(path) for path in scanned]
@@ -162,7 +166,9 @@ def lock_skill(
             f"incomplete domain inventory for {', '.join(incomplete_domains)}: "
             f"{_LISTING_URL_DECODE_WARNING}"
         )
-    domains = sorted({domain for r in results for domain in r.domains})
+    domains = sorted(
+        {domain for r, allow in zip(results, in_root) if allow for domain in r.domains}
+    )
     entry: dict = {"files": dict(sorted(files.items())), "risk_level": highest_level(results)}
     if domains:
         entry["domains"] = domains

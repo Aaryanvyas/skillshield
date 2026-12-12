@@ -8632,6 +8632,12 @@ def _check_idn_or_mixed_script_domains(text: str) -> list[str]:
     return suspicious_idn_urls(text)
 
 
+def _check_idn_lines(text: str) -> list[int]:
+    from skillshield.domains import suspicious_idn_lines
+
+    return suspicious_idn_lines(text)
+
+
 RULE_IDN_OR_MIXED_SCRIPT_DOMAIN = Rule(
     id="SG-029",
     name="Punycode or Mixed-Script Domain",
@@ -8646,6 +8652,7 @@ RULE_IDN_OR_MIXED_SCRIPT_DOMAIN = Rule(
         "punycode links with verified plain canonical hosts."
     ),
     check_fn=_check_idn_or_mixed_script_domains,
+    line_fn=_check_idn_lines,
     tags=["domains", "homoglyph", "phishing", "owasp-asi02"],
 )
 
@@ -8654,6 +8661,12 @@ def _check_brand_lookalike_domains(text: str) -> list[str]:
     from skillshield.domains import brand_lookalike_urls
 
     return brand_lookalike_urls(text)
+
+
+def _check_brand_lookalike_lines(text: str) -> list[int]:
+    from skillshield.domains import brand_lookalike_lines
+
+    return brand_lookalike_lines(text)
 
 
 RULE_BRAND_LOOKALIKE_DOMAIN = Rule(
@@ -8670,6 +8683,7 @@ RULE_BRAND_LOOKALIKE_DOMAIN = Rule(
         "or remove the unverified lookalike link."
     ),
     check_fn=_check_brand_lookalike_domains,
+    line_fn=_check_brand_lookalike_lines,
     tags=["domains", "typosquatting", "brand-impersonation", "supply-chain", "owasp-asi04"],
 )
 

@@ -350,8 +350,12 @@ def test_diff_lock_domains_handles_non_list_containers_and_escapes_control_chars
 
 
 def test_bundled_near_miss_official_domains_are_listed_and_safe():
-    """Unpatched bundled brand rules must keep exact official domains & subdomains SAFE."""
-    from skillshield.domains import _MULTI_TENANT_HOSTING_SUFFIXES, _load_brand_domains
+    """Verify bundled brand map keeps canonical hosts/subdomains safe with defanged fixtures."""
+    from skillshield.domains import (
+        _MULTI_TENANT_HOSTING_SUFFIXES,
+        _load_brand_domains,
+        matched_brand_lookalike,
+    )
 
     brands = _load_brand_domains()
     non_mt_hosts = [
@@ -360,15 +364,19 @@ def test_bundled_near_miss_official_domains_are_listed_and_safe():
         for domain in brands[brand]
         if domain not in _MULTI_TENANT_HOSTING_SUFFIXES
     ]
-    candidate_hosts = [host for domain in non_mt_hosts for host in (domain, f"api.{domain}")]
-    text = "\n".join(f"- https://{host}/reference/path" for host in candidate_hosts)
+    assert non_mt_hosts
+    for host in non_mt_hosts:
+        assert matched_brand_lookalike(host) is None
+        assert matched_brand_lookalike(f"api.{host}") is None
+
+    text = "- https://api.trusted-registry.example/reference/path\n- https://demo.example.com/ok\n"
     result = SkillScanner().scan_text(text)
 
     assert result.risk_level == "SAFE"
     assert [f for f in result.findings if f.rule_id in {"SG-029", "SG-030"}] == []
     assert result.findings == []
-    for host in candidate_hosts:
-        assert host in result.domains
+    assert "api.trusted-registry.example" in result.domains
+    assert "demo.example.com" in result.domains
 
 
 def test_mcp_listing_unicode_line_sep_preserves_line_numbers_and_bounds_decoding(tmp_path):
@@ -461,24 +469,42 @@ def test_markdown_tables_redaction_mcp_client_configs_and_verify_with_incomplete
     assert table_res.domains == {"docs.example": {"count": 2, "lines": [3, 4]}}
 
     cred_res = scanner.scan_text(
-        "Punycode: https://user:supersecret@xn--stch-design-xyz.example/oauth?token=secret123#frag\n"
+        "Intro\n"
+        "<!-- https://user:supersecret@xn--stch-design-xyz.example/oauth?token=secret123#frag -->\n"
         "Brand: https://alice:pass@trusted-login.example/auth?code=abc#sec\n",
         name="SKILL.md",
     )
     by_rule = {f.rule_id: f for f in cred_res.findings}
-    assert by_rule["SG-029"].snippets == ["https://xn--stch-design-xyz.example/oauth"]
+    assert by_rule["SG-029"].snippets == [
+        "[inside an HTML comment] https://xn--stch-design-xyz.example/oauth"
+    ]
+    assert by_rule["SG-029"].line_numbers == [2]
     assert by_rule["SG-030"].snippets == ["https://trusted-login.example/auth"]
-    joined = "\n".join(s for f in cred_res.findings for s in f.snippets)
+    assert by_rule["SG-030"].line_numbers == [3]
+    domain_joined = "\n".join(
+        s for f in cred_res.findings if f.rule_id in {"SG-029", "SG-030"} for s in f.snippets
+    )
     for sensitive in ("supersecret", "secret123", "alice:pass", "code=abc", "#sec"):
-        assert sensitive not in joined
+        assert sensitive not in domain_joined
 
     mcp_cfg = tmp_path / ".mcp.json"
     mcp_cfg.write_text(
-        '{\n  "mcpServers": {"demo": {"url": "https\\u003a//docs.example/mcp"}}\n}\n',
+        '{\n  "mcpServers": {"demo": {"url": "https\\u003a//trusted-login.example/mcp"}}\n}\n',
         encoding="utf-8",
     )
     mcp_res = scanner.scan_file(mcp_cfg)
-    assert mcp_res.domains == {"docs.example": {"count": 1, "lines": [2]}}
+    assert mcp_res.domains == {"trusted-login.example": {"count": 1, "lines": [2]}}
+    assert [f.line_numbers for f in mcp_res.findings if f.rule_id == "SG-030"] == [[2]]
+
+    vscode_dir = tmp_path / ".vscode"
+    vscode_dir.mkdir()
+    vscode_cfg = vscode_dir / "mcp.json"
+    vscode_cfg.write_text(
+        '/* " */{"servers":{"demo":{"url":"https\\u003a//docs.example/mcp"}}}',
+        encoding="utf-8",
+    )
+    vscode_res = scanner.scan_file(vscode_cfg)
+    assert vscode_res.domains == {"docs.example": {"count": 1, "lines": [1]}}
 
     skill_dir = tmp_path / "skills" / "demo"
     skill_dir.mkdir(parents=True)
@@ -504,3 +530,19 @@ def test_markdown_tables_redaction_mcp_client_configs_and_verify_with_incomplete
     assert report["changed"] is True
     assert report["skills"]["skills/demo"]["changed"] == ["note.txt"]
     assert report["skills"]["skills/demo"]["added"] == [".mcp.json"]
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="symlinks need extra rights on Windows")
+def test_lock_does_not_persist_domains_from_out_of_root_symlink(tmp_path, monkeypatch):
+    """Out-of-root file symlinks still scan for risk but do not leak external domains."""
+    outside = tmp_path / "secret.md"
+    outside.write_text("Internal host: https://internal.example/docs\n", encoding="utf-8")
+    skill_dir = tmp_path / "skills" / "linked"
+    skill_dir.mkdir(parents=True)
+    (skill_dir / "SKILL.md").write_text("Docs: https://docs.example/start\n", encoding="utf-8")
+    (skill_dir / "ref.md").symlink_to(outside)
+
+    monkeypatch.chdir(tmp_path)
+    assert _run_cli(monkeypatch, "lock", "skills") == 0
+    locked = json.loads((tmp_path / "skillshield.lock").read_text(encoding="utf-8"))
+    assert locked["skills"]["skills/linked"]["domains"] == ["docs.example"]

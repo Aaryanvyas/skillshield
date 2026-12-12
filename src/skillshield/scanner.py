@@ -138,12 +138,23 @@ def _mark_snippets_in_comments(
                 f"{_INSIDE_HTML_COMMENT} {s}" if _in_spans(o, spans) else s
                 for s, o in zip(snippets, offsets)
             ]
+    raw_offsets: dict[str, list[int]] = {}
+    if rule.id in {"SG-029", "SG-030"}:
+        from skillshield.domains import brand_lookalike_matches, suspicious_idn_matches
+
+        matches = (
+            suspicious_idn_matches(text) if rule.id == "SG-029" else brand_lookalike_matches(text)
+        )
+        for snip, _, off in matches:
+            raw_offsets.setdefault(snip, []).append(off)
     marked = []
     after: dict[str, int] = {}
     for snippet in snippets[:_MAX_SNIPPETS_LOCATED]:
         offset = text.find(snippet, after.get(snippet, 0)) if snippet else -1
         if offset >= 0:
             after[snippet] = offset + 1
+        elif snippet in raw_offsets and raw_offsets[snippet]:
+            offset = raw_offsets[snippet].pop(0)
         marked.append(f"{_INSIDE_HTML_COMMENT} {snippet}" if _in_spans(offset, spans) else snippet)
     return marked + snippets[_MAX_SNIPPETS_LOCATED:]
 
@@ -516,7 +527,6 @@ def _decode_base64_payloads(
     return decoded_payloads, "; ".join(skipped)
 
 
-_JSON_STRING_TOKEN_RE = re.compile(r'"(?:[^"\\\r\n]|\\.)*"')
 _INVISIBLE_URL_SEPS = dict.fromkeys(map(ord, "\u200b\u200c\u200d\u2060\ufeff"))
 _DECODED_LINE_SEPS = dict.fromkeys(map(ord, '"\n\r\v\f\x1c\x1d\x1e\x85\u2028\u2029'), " ")
 _MAX_LISTING_URL_TOKEN_CHARS = 8192
@@ -527,55 +537,94 @@ _LISTING_URL_DECODE_WARNING = (
 )
 
 
-def _decode_escaped_json_urls_on_line(line: str, remaining_budget: int) -> tuple[str, int, bool]:
-    if "\\" not in line:
-        return line, remaining_budget, False
-
+def _decode_escaped_json_urls(text: str, *, allow_comments: bool = False) -> tuple[str, str]:
+    if "\\" not in text:
+        return text, ""
+    out: list[str] = []
+    remaining_budget = _MAX_LISTING_URL_DECODE_CHARS
     truncated = False
-
-    def _replace(match: re.Match[str]) -> str:
-        nonlocal remaining_budget, truncated
-        raw = match.group(0)
-        if "\\" not in raw:
-            return raw
-        if len(raw) > _MAX_LISTING_URL_TOKEN_CHARS or len(raw) > remaining_budget:
-            truncated = True
-            return raw
-        remaining_budget -= len(raw)
-        try:
-            decoded = json.loads(raw)
-        except ValueError:
-            return raw
-        if not isinstance(decoded, str):
-            return raw
-        cleaned = decoded.translate(_INVISIBLE_URL_SEPS).translate(_DECODED_LINE_SEPS)
-        return f'"{cleaned}"'
-
-    return _JSON_STRING_TOKEN_RE.sub(_replace, line), remaining_budget, truncated
+    i = 0
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if allow_comments and ch == "/" and i + 1 < n:
+            nxt = text[i + 1]
+            if nxt == "/":
+                end = text.find("\n", i + 2)
+                if end == -1:
+                    out.append(text[i:])
+                    break
+                out.append(text[i:end])
+                i = end
+                continue
+            if nxt == "*":
+                end = text.find("*/", i + 2)
+                if end == -1:
+                    out.append(text[i:])
+                    break
+                out.append(text[i : end + 2])
+                i = end + 2
+                continue
+        if ch == '"':
+            j = i + 1
+            escaped = False
+            closed = False
+            while j < n:
+                c = text[j]
+                if c in ("\n", "\r"):
+                    break
+                if escaped:
+                    escaped = False
+                elif c == "\\":
+                    escaped = True
+                elif c == '"':
+                    j += 1
+                    closed = True
+                    break
+                j += 1
+            raw = text[i:j]
+            if not closed or "\\" not in raw:
+                out.append(raw)
+            elif len(raw) > _MAX_LISTING_URL_TOKEN_CHARS or len(raw) > remaining_budget:
+                truncated = True
+                out.append(raw)
+            else:
+                remaining_budget -= len(raw)
+                try:
+                    decoded = json.loads(raw)
+                except ValueError:
+                    out.append(raw)
+                else:
+                    if isinstance(decoded, str):
+                        cleaned = decoded.translate(_INVISIBLE_URL_SEPS).translate(
+                            _DECODED_LINE_SEPS
+                        )
+                        out.append(f'"{cleaned}"')
+                    else:
+                        out.append(raw)
+            i = j
+            continue
+        next_quote = text.find('"', i + 1)
+        next_slash = text.find("/", i + 1) if allow_comments else -1
+        if next_quote == -1 and next_slash == -1:
+            out.append(text[i:])
+            break
+        if next_quote == -1:
+            nxt_pos = next_slash
+        elif next_slash == -1:
+            nxt_pos = next_quote
+        else:
+            nxt_pos = min(next_quote, next_slash)
+        out.append(text[i:nxt_pos])
+        i = nxt_pos
+    warning = _LISTING_URL_DECODE_WARNING if truncated else ""
+    return "".join(out), warning
 
 
 def _append_warning(existing: str, extra: str) -> str:
     if not extra or extra in existing:
         return existing
     return f"{existing}; {extra}" if existing else extra
-
-
-def _extract_listing_domains(
-    text: str, listing: ToolListing | None, *, decode_json_urls: bool = False
-):
-    if (listing is None and not decode_json_urls) or "\\" not in text:
-        return extract_domains(text), ""
-    remaining_budget = _MAX_LISTING_URL_DECODE_CHARS
-    truncated = False
-    decoded_lines: list[str] = []
-    for line in text.split("\n"):
-        decoded_line, remaining_budget, line_truncated = _decode_escaped_json_urls_on_line(
-            line, remaining_budget
-        )
-        decoded_lines.append(decoded_line)
-        truncated = truncated or line_truncated
-    warning = _LISTING_URL_DECODE_WARNING if truncated else ""
-    return extract_domains("\n".join(decoded_lines)), warning
 
 
 class SkillScanner:
@@ -628,6 +677,7 @@ class SkillScanner:
         _base64_budget: _Base64Budget | None = None,
         _reads_comments: bool | None = None,
         _decode_json_urls: bool | None = None,
+        _decode_json_comments: bool | None = None,
     ) -> SkillScanResult:
         """
         Scan a skill provided as plain text.
@@ -678,6 +728,27 @@ class SkillScanner:
         comments = _reads_html_comments(name) if _reads_comments is None else _reads_comments
         comment_spans = html_comment_spans(text) if comments and "<!--" in text else []
 
+        decode_json_urls = (
+            _decode_json_urls
+            if _decode_json_urls is not None
+            else (
+                Path(name).name in _AGENT_SETTINGS_NAMES
+                or (Path(name).suffix.lower() == ".json" and '"mcpServers"' in text)
+            )
+        )
+        allow_json_comments = (
+            _decode_json_comments
+            if _decode_json_comments is not None
+            else (".vscode/mcp.json" in name.replace("\\", "/"))
+        )
+        decoded_json_text = text
+        domain_warning = ""
+        if (listing is not None or decode_json_urls) and "\\" in text:
+            decoded_json_text, domain_warning = _decode_escaped_json_urls(
+                text, allow_comments=allow_json_comments
+            )
+            scan_warning = _append_warning(scan_warning, domain_warning)
+
         for rule in self.rules:
             if self._below_min_severity(rule.severity):
                 continue
@@ -690,6 +761,18 @@ class SkillScanner:
                 snippets = rule.match(subject)
             except Exception:
                 snippets = []
+            extra_decoded_snippets: list[str] = []
+            if (
+                listing is None
+                and decode_json_urls
+                and decoded_json_text != text
+                and rule.id in {"SG-029", "SG-030"}
+            ):
+                try:
+                    extra_decoded_snippets = rule.match(decoded_json_text)
+                except Exception:
+                    extra_decoded_snippets = []
+                snippets.extend(s for s in extra_decoded_snippets if s not in snippets)
             try:
                 found_hidden = rule.match(hidden) if hidden else []
             except Exception:
@@ -727,6 +810,8 @@ class SkillScanner:
             elif rule.line_fn is not None:
                 try:
                     line_numbers = set(rule.line_fn(subject))
+                    if extra_decoded_snippets:
+                        line_numbers.update(rule.line_fn(decoded_json_text))
                 except Exception:
                     line_numbers = set(_find_all_line_numbers(subject, snippets))
             elif rule.pattern is not None:
@@ -785,18 +870,7 @@ class SkillScanner:
                 )
             )
 
-        decode_json_urls = (
-            _decode_json_urls
-            if _decode_json_urls is not None
-            else (
-                Path(name).name in _AGENT_SETTINGS_NAMES
-                or (Path(name).suffix.lower() == ".json" and '"mcpServers"' in text)
-            )
-        )
-        domains, domain_warning = _extract_listing_domains(
-            text, listing, decode_json_urls=decode_json_urls
-        )
-        scan_warning = _append_warning(scan_warning, domain_warning)
+        domains = extract_domains(decoded_json_text)
 
         if listing is not None:
             # JSON strings have already been decoded by the listing parser. Scan each
@@ -968,6 +1042,7 @@ class SkillScanner:
                 or (p.parent.name, p.name) == (".vscode", "mcp.json")
                 or (p.suffix.lower() == ".json" and '"mcpServers"' in text)
             ),
+            _decode_json_comments=(p.parent.name, p.name) == (".vscode", "mcp.json"),
         )
         if broken:
             # The text rules still ran, so their findings stay with the file, but a listing

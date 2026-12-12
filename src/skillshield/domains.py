@@ -123,38 +123,39 @@ def _normalized_host(raw_url: str) -> str | None:
         return host
 
 
-def find_url_hosts(text: str) -> list[tuple[str, str]]:
-    """Return ``(matched_url, normalized_host)`` pairs in appearance order."""
+def _find_url_records(text: str) -> list[tuple[str, str, int, int]]:
+    """Return ``(raw_url, host, line_no, offset)`` using 1-based physical ``\\n`` lines."""
     if "://" not in text:
         return []
-    pairs: list[tuple[str, str]] = []
-    for match in _URL_RE.finditer(text):
-        raw = match.group(0).rstrip(_TRAILING_URL_PUNCTUATION)
-        host = _normalized_host(raw)
-        if host:
-            pairs.append((raw, host))
-    return pairs
+    records: list[tuple[str, str, int, int]] = []
+    offset_base = 0
+    for line_no, line in enumerate(text.split("\n"), start=1):
+        if "://" in line:
+            for match in _URL_RE.finditer(line):
+                raw = match.group(0).rstrip(_TRAILING_URL_PUNCTUATION)
+                host = _normalized_host(raw)
+                if host:
+                    records.append((raw, host, line_no, offset_base + match.start()))
+        offset_base += len(line) + 1
+    return records
+
+
+def find_url_hosts(text: str) -> list[tuple[str, str]]:
+    """Return ``(matched_url, normalized_host)`` pairs in appearance order."""
+    return [(raw, host) for raw, host, _, _ in _find_url_records(text)]
 
 
 def extract_domains(text: str) -> dict[str, dict[str, Any]]:
     """Return per-domain counts and 1-based physical line numbers for all URLs in ``text``."""
-    if "://" not in text:
-        return {}
     records: dict[str, dict[str, Any]] = {}
-    for line_no, line in enumerate(text.split("\n"), start=1):
-        if "://" not in line:
-            continue
-        for match in _URL_RE.finditer(line):
-            host = _normalized_host(match.group(0))
-            if not host:
-                continue
-            entry = records.get(host)
-            if entry is None:
-                records[host] = {"count": 1, "lines": [line_no]}
-            else:
-                entry["count"] += 1
-                if entry["lines"][-1] != line_no:
-                    entry["lines"].append(line_no)
+    for _, host, line_no, _ in _find_url_records(text):
+        entry = records.get(host)
+        if entry is None:
+            records[host] = {"count": 1, "lines": [line_no]}
+        else:
+            entry["count"] += 1
+            if entry["lines"][-1] != line_no:
+                entry["lines"].append(line_no)
     return dict(sorted(records.items()))
 
 
@@ -250,26 +251,46 @@ def _redacted_url_snippet(raw_url: str) -> str:
     return urlunsplit((parsed.scheme, netloc, parsed.path, "", ""))
 
 
+def suspicious_idn_matches(text: str) -> list[tuple[str, int, int]]:
+    """Return ``(redacted_url, line_no, offset)`` for all punycode/mixed-script URLs."""
+    return [
+        (_redacted_url_snippet(raw), line_no, offset)
+        for raw, host, line_no, offset in _find_url_records(text)
+        if is_punycode_or_mixed_script(host)
+    ]
+
+
 def suspicious_idn_urls(text: str) -> list[str]:
     """Return unique redacted URLs whose host is punycode (``xn--``) or mixes Unicode scripts."""
-    seen: dict[str, None] = {}
-    for raw, host in find_url_hosts(text):
-        if is_punycode_or_mixed_script(host):
-            seen.setdefault(_redacted_url_snippet(raw), None)
-    return list(seen)
+    return list(dict.fromkeys(snippet for snippet, _, _ in suspicious_idn_matches(text)))
+
+
+def suspicious_idn_lines(text: str) -> list[int]:
+    """Return sorted 1-based line numbers for punycode or mixed-script URLs."""
+    return sorted({line_no for _, line_no, _ in suspicious_idn_matches(text)})
+
+
+def brand_lookalike_matches(text: str) -> list[tuple[str, int, int]]:
+    """Return ``(redacted_url, line_no, offset)`` for all brand-lookalike URLs."""
+    records = _find_url_records(text)
+    if not records:
+        return []
+    brands = _load_brand_domains()
+    return [
+        (_redacted_url_snippet(raw), line_no, offset)
+        for raw, host, line_no, offset in records
+        if matched_brand_lookalike(host, brands) is not None
+    ]
 
 
 def brand_lookalike_urls(text: str) -> list[str]:
     """Return unique redacted URLs whose host contains a well-known brand outside its own domains."""
-    pairs = find_url_hosts(text)
-    if not pairs:
-        return []
-    brands = _load_brand_domains()
-    seen: dict[str, None] = {}
-    for raw, host in pairs:
-        if matched_brand_lookalike(host, brands) is not None:
-            seen.setdefault(_redacted_url_snippet(raw), None)
-    return list(seen)
+    return list(dict.fromkeys(snippet for snippet, _, _ in brand_lookalike_matches(text)))
+
+
+def brand_lookalike_lines(text: str) -> list[int]:
+    """Return sorted 1-based line numbers for brand-lookalike URLs."""
+    return sorted({line_no for _, line_no, _ in brand_lookalike_matches(text)})
 
 
 def aggregate_domains(results: list[Any]) -> list[dict[str, Any]]:
