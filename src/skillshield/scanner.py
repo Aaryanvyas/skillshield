@@ -889,46 +889,62 @@ class SkillScanner:
                 for r in text_rules
                 if r.id == "SG-008" or not self._below_min_severity(r.severity)
             ]
-            field_scanner = SkillScanner(rules=field_rules)
-            # JSON escapes can hide a Base64 run from the raw scan. Share its budget
-            # and reuse decoded candidates, so fields neither reset the limit nor
-            # decode ordinary raw payloads a second time.
-            by_rule = {finding.rule_id: finding for finding in findings}
-            # The same text in many fields (a repeated enum value) is scanned once.
-            field_results: dict[str, SkillScanResult] = {}
-            schema_walks: dict[int, bool] = {}
+            if not field_rules:
+                if any(
+                    r.id == "SG-108" and not self._below_min_severity(r.severity)
+                    for r in self.rules
+                ) and any(
+                    not walk_schema_property_names(tool.input_schema)[1] for tool in listing.tools
+                ):
+                    scan_warning = _append_warning(
+                        scan_warning,
+                        "an MCP tool's input schema was too large to read in full; "
+                        "property names past the limit were not checked",
+                    )
+                surfaces = []
+            else:
+                field_scanner = SkillScanner(rules=field_rules)
+                # JSON escapes can hide a Base64 run from the raw scan. Share its budget
+                # and reuse decoded candidates, so fields neither reset the limit nor
+                # decode ordinary raw payloads a second time.
+                by_rule = {finding.rule_id: finding for finding in findings}
+                # The same text in many fields (a repeated enum value) is scanned once.
+                field_results: dict[str, SkillScanResult] = {}
+                schema_walks: dict[int, bool] = {}
 
-            def _schema_names(tool):
-                found, complete = walk_schema_property_names(tool.input_schema)
-                schema_walks[id(tool)] = complete
-                return found
+                def _schema_names(tool):
+                    found, complete = walk_schema_property_names(tool.input_schema)
+                    schema_walks[id(tool)] = complete
+                    return found
 
-            surfaces: list[tuple[str, int, list]] = [
-                (
-                    f"tool {tool.name!r}",
-                    tool.line,
-                    # Property names reach the model too, so the text rules read them,
-                    # split into words ("ignore_previous_instructions" as a sentence).
-                    [
-                        tool.name,
-                        tool.description,
-                        tool.input_schema,
-                        # The decoded name as written too, so a name in a script the
-                        # splitter does not keep (Chinese, say) still reaches the rules.
-                        [text for n in names for text in (n, property_name_words(n))],
-                    ],
+                surfaces = [
+                    (
+                        f"tool {tool.name!r}",
+                        tool.line,
+                        # Property names reach the model too, so the text rules read them,
+                        # split into words ("ignore_previous_instructions" as a sentence).
+                        [
+                            tool.name,
+                            tool.description,
+                            tool.input_schema,
+                            # The decoded name as written too, so a name in a script the
+                            # splitter does not keep (Chinese, say) still reaches the rules.
+                            [text for n in names for text in (n, property_name_words(n))],
+                        ],
+                    )
+                    for tool, names in (
+                        (tool, [n for n, _ in _schema_names(tool)]) for tool in listing.tools
+                    )
+                ]
+                if any(not complete for complete in schema_walks.values()):
+                    scan_warning = _append_warning(
+                        scan_warning,
+                        "an MCP tool's input schema was too large to read in full; "
+                        "property names past the limit were not checked",
+                    )
+                surfaces.extend(
+                    (entry.label, entry.line, entry.values) for entry in listing.entries
                 )
-                for tool, names in (
-                    (tool, [n for n, _ in _schema_names(tool)]) for tool in listing.tools
-                )
-            ]
-            if any(not complete for complete in schema_walks.values()):
-                scan_warning = _append_warning(
-                    scan_warning,
-                    "an MCP tool's input schema was too large to read in full; "
-                    "property names past the limit were not checked",
-                )
-            surfaces.extend((entry.label, entry.line, entry.values) for entry in listing.entries)
             for label, line, values in surfaces:
                 tool_hits: dict[str, tuple[Rule, list[str]]] = {}
                 tool_rated: dict[str, Severity | None] = {}
